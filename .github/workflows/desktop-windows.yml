@@ -1,0 +1,162 @@
+name: Desktop (Windows)
+
+# Builds Klipbord for Windows.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   SOURCE_REPO_TOKEN   read access for the build checkout
+#   KLIPBORD_GA_SECRET  Google Analytics Measurement Protocol API secret
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Commit or branch to build
+        required: true
+      source_repo:
+        description: Repository to build
+        default: asshyy-ktz/clipmint-flutter
+
+run-name: Windows ${{ inputs.source_ref }}
+
+concurrency:
+  group: desktop-windows-${{ inputs.source_ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.41.3'
+
+jobs:
+  windows:
+    name: Build Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: src/desktop
+    steps:
+      - name: Check secrets
+        working-directory: .
+        run: if (-not $env:SOURCE_REPO_TOKEN) { throw 'SOURCE_REPO_TOKEN secret is not set' }
+        env:
+          SOURCE_REPO_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+      - name: Build Windows
+        # `flutter test` leaves build/native_assets pointing at this runner's
+        # own paths; the bundle must get the release mapping instead.
+        run: |
+          foreach ($d in @("build/native_assets", ".dart_tool/flutter_build")) { if (Test-Path $d) { Remove-Item -Recurse -Force $d } }
+          # Dart can't load a bundled DLL by bare name on Windows (error 87), so
+          # the release looks SQLite up in the process; the runner loads
+          # windows/sqlite3mc/sqlite3mc.dll by full path (see its README).
+          (Get-Content pubspec.yaml) -replace '^(\s+)source: sqlite3mc$', '$1source: process' | Set-Content pubspec.yaml
+          if (-not (Select-String -Path pubspec.yaml -Pattern '^\s+source: process$' -Quiet)) { throw 'could not switch SQLite to process lookup' }
+          flutter pub get
+          if (-not $env:KLIPBORD_GA_SECRET) { Write-Warning 'KLIPBORD_GA_SECRET secret is not set: this build sends no usage stats' }
+          flutter build windows --release --dart-define=KLIPBORD_GA_SECRET=$env:KLIPBORD_GA_SECRET
+        env:
+          KLIPBORD_GA_SECRET: ${{ secrets.KLIPBORD_GA_SECRET }}
+          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+          CXXFLAGS: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+
+      - name: Check bundled SQLite
+        run: |
+          $dll = Get-ChildItem build/windows/x64/runner/Release -Recurse -Filter '*sqlite3*.dll' | Select-Object -First 1
+          if (-not $dll) { throw 'SQLite (sqlite3mc) DLL missing from the Release bundle' }
+          Write-Host "Bundled $($dll.FullName)"
+          $manifestPath = 'build/windows/x64/runner/Release/data/flutter_assets/NativeAssetsManifest.json'
+          if (-not (Test-Path $manifestPath)) { throw 'NativeAssetsManifest.json is missing' }
+          $manifest = Get-Content $manifestPath -Raw
+          Write-Host "Native assets: $manifest"
+          if ($manifest -notmatch '"process"') { throw "SQLite is not looked up in the process: $manifest" }
+
+      - name: Bundle Visual C++ runtime
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -property installationPath
+          $crt = Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC') -Directory -Recurse -Filter 'Microsoft.VC*.CRT' |
+            Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch 'onecore|debug' } |
+            Select-Object -First 1
+          if (-not $crt) { Write-Warning 'VC++ runtime not found; the build relies on the installed redistributable'; exit 0 }
+          Copy-Item (Join-Path $crt.FullName '*.dll') build/windows/x64/runner/Release
+          Write-Host "Bundled runtime from $($crt.FullName)"
+
+      - name: Zip Release folder
+        run: Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath build/clipmint-windows-x64.zip
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build installer
+        run: |
+          $base = ((Select-String -Path pubspec.yaml -Pattern '^version:\s*([\d.]+)').Matches[0].Groups[1].Value)
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw 'ISCC.exe not found after installing Inno Setup' }
+          & $iscc "/DAppVersion=$base" "/DSourceDir=$PWD\build\windows\x64\runner\Release" windows/installer/clipmint.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path "build/installer/Klipbord-Setup-$base.exe")) { throw 'Installer exe missing' }
+
+      - name: Build MSIX
+        run: |
+          $base = ((Select-String -Path pubspec.yaml -Pattern '^version:\s*([\d.]+)').Matches[0].Groups[1].Value)
+          $version = "$base.${{ github.run_number }}"
+          dart run msix:create `
+            --build-windows false `
+            --version $version `
+            --display-name Klipbord `
+            --publisher-display-name Klipbord `
+            --identity-name com.clipmint.desktop `
+            --logo-path ../assets/icon/icon.png `
+            --capabilities internetClient,internetClientServer,privateNetworkClientServer `
+            --install-certificate false `
+            --output-path build/msix `
+            --output-name Klipbord
+
+      - name: Export test certificate
+        run: |
+          $version = ((Select-String -Path pubspec.lock -Pattern '^  msix:' -Context 0,8).Context.PostContext | Select-String 'version: "(.+)"').Matches[0].Groups[1].Value
+          $cache = if ($env:PUB_CACHE) { $env:PUB_CACHE } else { Join-Path $env:LOCALAPPDATA 'Pub/Cache' }
+          $pfx = Join-Path $cache "hosted/pub.dev/msix-$version/lib/assets/test_certificate.pfx"
+          $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($pfx, '1234')
+          [IO.File]::WriteAllBytes((Join-Path $PWD 'build/msix/clipmint-test.cer'), $cert.Export('Cert'))
+          Write-Host "Test certificate subject: $($cert.Subject)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipmint-windows-x64-zip
+          path: src/desktop/build/clipmint-windows-x64.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipmint-windows-setup
+          path: src/desktop/build/installer/Klipbord-Setup-*.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipmint-windows-msix
+          path: |
+            src/desktop/build/msix/Klipbord.msix
+            src/desktop/build/msix/clipmint-test.cer
+          if-no-files-found: error
